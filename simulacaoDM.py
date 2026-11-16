@@ -34,29 +34,47 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.linalg import spsolve
 
 # ============================ GEOMETRIA (mm) ===============================
-R_ESPELHO = 6.35                       # diâmetro do espelho = 12.7 mm
-R_ANEIS = [2.7, 5.0, R_ESPELHO]        # raio externo de cada anel (estimado do desenho)
+R_ESPELHO = 9.5                        # raio do espelho (diâmetro = 19 mm)
+R_ANEIS = [3.8, 7, R_ESPELHO]          # raio externo de cada anel
 N_SETORES = [8, 16, 16]                # segmentos por anel
 PRIMEIRO_SEG = [1, 9, 25]              # numeração do 1º segmento de cada anel
 N_SEG = 40
 
+# ----- Geometria/escala da versão anterior (referência) --------------------
+# Usada para manter a escala dos resultados (deformação, fase, foco) quando as
+# dimensões do espelho mudam. Se não quiser essa compensação, atribua
+# diretamente os valores de W_MM e CURV_POR_VOLT abaixo.
+R_REF = 6.35             # raio do espelho de referência (mm)
+PUPILA_REF = 10.0        # diâmetro da pupila de referência (mm)
+W_REF = 3.0              # raio 1/e² do feixe de referência (mm)
+CURV_REF = 5e-4          # curvatura por volt de referência (1/(m·V))
+
 # ======================= PARÂMETROS PADRÃO (ajustáveis) ====================
 LAMBDA_NM = 633.0        # comprimento de onda (nm)
-W_MM = 3.0               # raio 1/e² do feixe no espelho (mm)
-PUPILA_MM = 11.5         # diâmetro da pupila (mm)
+PUPILA_MM = 14           # diâmetro da pupila (mm)
 FOCO_MM = 500.0          # distância focal da lente que forma o plano focal (mm)
 V_MIN, V_MAX = 0.0, 300.0   # faixa de tensão (só para a escala de cores)
 V_REPOUSO = 150.0        # tensão que corresponde a "sem deformação" (V)
-CURV_POR_VOLT = 5e-4     # modelo bimorfo: curvatura por volt (1/(m·V))
 COEF_NM_POR_V = 1.0      # modelo local: deformação por volt (nm/V)
 SIGMA_MM = 0.6           # modelo local: suavização entre segmentos (mm)
+
+# Escalas derivadas da geometria de referência:
+#  - o feixe ocupa a mesma fração da pupila que antes (w/pupila constante);
+#  - no modelo bimorfo, a deformação para uma dada curvatura cresce com R²,
+#    então a sensibilidade é reduzida por (R_REF/R)² para manter a mesma
+#    amplitude de deformação/fase para as mesmas tensões.
+W_MM = W_REF * PUPILA_MM / PUPILA_REF                  # raio 1/e² do feixe no espelho (mm)
+CURV_POR_VOLT = CURV_REF * (R_REF / R_ESPELHO) ** 2    # modelo bimorfo: 1/(m·V)
 
 MODELO = "bimorfo"       # "bimorfo" ou "local"
 JANELA_UM = None         # meia-largura da janela do plano focal (µm); None = automática
 
-# Malha de simulação no plano do espelho
+# Malha de simulação no plano do espelho.
+# O lado da malha acompanha o tamanho do espelho (com 5% de folga), de modo que
+# alterar R_ESPELHO nunca corta o espelho nem a pupila. O nº de pixels sobre o
+# espelho (e o tempo de cálculo) permanece o mesmo.
 N_GRID = 512
-L_GRID = 13.0e-3         # lado da malha (m); precisa ser > diâmetro do espelho
+L_GRID = 2.1 * R_ESPELHO * 1e-3    # lado da malha (m)
 
 
 # ============================ LEITURA DO CSV ===============================
@@ -364,38 +382,176 @@ def salvar_foco(res, args, nome_arquivo_saida, dpi=200):
     )
     plt.close(fig)
     print(f"Imagem recortada do plano focal salva em: {nome_arquivo_saida}")
-
-# ============================ PROGRAMA ======================================
-def main():
-    CAMINHO_CSV = "-1.00.csv"
-
+    
+def salvar_piso_fase(res, args, caminho_saida, dpi=200, niveis=20, vmax=None):
+    """Salva só a projeção de contornos da fase (a que fica no "chão" do gráfico 3D),
+    sem eixos, título nem barra de cores, recortada rente à pupila.
+ 
+    niveis: número de faixas de cor dos contornos (igual ao do gráfico 3D).
+    vmax:   escala de cor fixa, de -vmax a +vmax (rad). Com None, usa o máximo
+            de cada arquivo (mesma escala do gráfico 3D); use um valor fixo
+            para que todas as imagens de uma varredura sejam comparáveis."""
+    x_mm = res["x"] * 1e3
+    R = args.pupila_mm / 2
+ 
+    sel = np.abs(x_mm) <= R * 1.01
+    xs = x_mm[sel]
+    fase = np.where(res["pupila"], res["fase"], np.nan)[np.ix_(sel, sel)]
+    X, Y = np.meshgrid(xs, xs)
+    if vmax is None:
+        vmax = np.nanmax(np.abs(fase)) or 1.0
+ 
+    n = len(xs)
+    fig = plt.figure(figsize=(n / 100, n / 100), dpi=dpi)
+    ax = fig.add_axes([0, 0, 1, 1])
+    ax.axis("off")
+    ax.contourf(X, Y, fase, levels=np.linspace(-vmax, vmax, niveis + 1),
+                cmap="turbo", vmin=-vmax, vmax=vmax, extend="both")
+    ax.set_xlim(xs[0], xs[-1])
+    ax.set_ylim(xs[0], xs[-1])
+    ax.set_aspect("equal")
+    fig.savefig(caminho_saida, dpi=dpi, bbox_inches="tight", pad_inches=0, facecolor="black")
+    plt.close(fig)
+    print(f"Imagem do piso da fase salva em: {caminho_saida}")
+    
+def guardar_imagens_comb(CAMINHO_CSV: str, modo, modo_adj, amp: float, amp_adj: float) -> None:
+        CAMINHO_CSV = CAMINHO_CSV
+        # Parâmetros: todos vêm dos valores padrão definidos no topo do arquivo
+        args = SimpleNamespace(
+            modelo=MODELO, lambda_nm=LAMBDA_NM, w_mm=W_MM, pupila_mm=PUPILA_MM,
+            foco_mm=FOCO_MM, janela_um=JANELA_UM, v_repouso=V_REPOUSO,
+            v_min=V_MIN, v_max=V_MAX, curv=CURV_POR_VOLT,
+            coef_nm_v=COEF_NM_POR_V, sigma_mm=SIGMA_MM,
+        )
+    
+        volt = ler_csv(CAMINHO_CSV)
+        res = simular(volt, args)
+        fig = figura(volt, res, args, Path(CAMINHO_CSV).name)
+        saida = f"datasetDM/comb/dataset/Z{modo}/Graficos/Z{modo}_Z{modo_adj}_amp{amp:.2f}_AMP{amp_adj:.2f}.png"
+        fig.savefig(saida, dpi=140, facecolor=fig.get_facecolor())
+        plt.close(fig)
+        print(f"RMS = {res['rms_nm']:.1f} nm | Strehl = {res['strehl']:.3f} -> {saida}")
+        # plt.show()
+        
+    
+        # ---- PLot 3d da fase
+            
+        fig = plot_fase_3d(res, args, Path(CAMINHO_CSV).name)
+        saida = f"datasetDM/comb/dataset/Z{modo}/Fase_3D/Z{modo}_Z{modo_adj}_amp{amp:.2f}_AMP{amp_adj:.2f}.png"
+        fig.savefig(saida, dpi=150, facecolor=fig.get_facecolor())
+        plt.close(fig)
+        print(f"Figura salva em {saida}")
+        # plt.show()
+            
+        saida_foco= f"datasetDM/comb/dataset/Z{modo}/Feixe_simulado/Z{modo}_Z{modo_adj}_amp{amp:.2f}_AMP{amp_adj:.2f}.png"
+        salvar_foco(res, saida_foco, saida_foco)
+            
+        saida_piso = f"datasetDM/comb/dataset/Z{modo}/Piso_de_fase/Z{modo}_Z{modo_adj}_amp{amp:.2f}_AMP{amp_adj:.2f}.png"
+        salvar_piso_fase(res, args, saida_piso)
+        
+        
+        plt.close()
+    
+def guardar_imagens(CAMINHO_CSV: str, modo, amp: float) -> None:
+    CAMINHO_CSV = CAMINHO_CSV
     # Parâmetros: todos vêm dos valores padrão definidos no topo do arquivo
     args = SimpleNamespace(
         modelo=MODELO, lambda_nm=LAMBDA_NM, w_mm=W_MM, pupila_mm=PUPILA_MM,
         foco_mm=FOCO_MM, janela_um=JANELA_UM, v_repouso=V_REPOUSO,
         v_min=V_MIN, v_max=V_MAX, curv=CURV_POR_VOLT,
         coef_nm_v=COEF_NM_POR_V, sigma_mm=SIGMA_MM,
-    )
-
+        )
+            
     volt = ler_csv(CAMINHO_CSV)
     res = simular(volt, args)
     fig = figura(volt, res, args, Path(CAMINHO_CSV).name)
-    saida = Path(CAMINHO_CSV).with_name(Path(CAMINHO_CSV).stem + "_simulacao.png")
+    saida = f"datasetDM/dataset/Z{modo}/Graficos/Z{modo}_amp{amp:.2f}.png"
     fig.savefig(saida, dpi=140, facecolor=fig.get_facecolor())
+    plt.close(fig)
     print(f"RMS = {res['rms_nm']:.1f} nm | Strehl = {res['strehl']:.3f} -> {saida}")
-    plt.show()
-
+    # plt.show()
+                
+            
     # ---- PLot 3d da fase
-    
+                    
     fig = plot_fase_3d(res, args, Path(CAMINHO_CSV).name)
-    saida = Path(CAMINHO_CSV).with_name(Path(CAMINHO_CSV).stem + "_fase3d.png")
+    saida = f"datasetDM/dataset/Z{modo}/Fase_3D/Z{modo}_amp{amp:.2f}.png"
     fig.savefig(saida, dpi=150, facecolor=fig.get_facecolor())
+    plt.close(fig)
     print(f"Figura salva em {saida}")
-    plt.show()
-    
-    saida_foco= Path(CAMINHO_CSV).with_name(Path(CAMINHO_CSV).stem + "_plano_focal_crop.png")
-    salvar_foco(res, saida_foco, "saida.png")
-    
+    # plt.show()
+                    
+    saida_foco= f"datasetDM/dataset/Z{modo}/Feixe_simulado/Z{modo}_amp{amp:.2f}.png"
+    salvar_foco(res, saida_foco, saida_foco)
+                    
+    saida_piso = f"datasetDM/dataset/Z{modo}/Piso_de_fase/Z{modo}_amp{amp:.2f}.png"
+    salvar_piso_fase(res, args, saida_piso)
+                
+                
+    plt.close()
 
-if __name__ == "__main__":
-    main()
+# ============================ PROGRAMA ======================================
+def main():
+    
+    # Bloco Z4
+    # Ponto de retomada manual
+    inicio_modo = 5
+    inicio_passo = 1.00
+    inicio_passo_adj = 1.00
+
+    # Flags de retomada
+    flag_modo = False
+    flag_passo = False
+    flag_passo_adj = False
+
+    for i in range(11):
+        modo = 5 + i
+
+        if not flag_modo:
+            if modo < inicio_modo:
+                continue
+            flag_modo = True
+
+        for j in range(41):
+            passo = round(1.00 - (j * 0.05), 2)
+
+            if not flag_passo:
+                if passo > inicio_passo:
+                    continue
+                flag_passo = True
+
+            for k in range(41):
+                passo_adj = round(1.00 - (k * 0.05), 2)
+
+                if not flag_passo_adj:
+                    if passo_adj > inicio_passo_adj:
+                        continue
+                    flag_passo_adj = True
+
+                if passo != 0.00 and passo_adj != 0.00:
+                    CAMINHO = (
+                        f"datasetDM/comb/Z4/"
+                        f"Z4_Z{modo}_amp{passo:.2f}_AMP{passo_adj:.2f}.csv"
+                    )
+
+                    guardar_imagens(
+                        CAMINHO, 4, modo, passo, passo_adj
+                    )
+
+            # Ao mudar o passo principal, a amplitude secundária
+            # volta a percorrer desde 1.00
+            flag_passo_adj = True
+
+        # Ao mudar o modo, a amplitude principal volta a 1.00
+        flag_passo = True
+
+
+
+                
+            
+    
+    # for i in range(201):
+    #     modo = 'All'
+    #     passo = 1.00 - (i * 0.01)
+    #     CAMINHO = f"datasetDM/ZAll/ZAll_cod/ZAll_amp{passo:.2f}.csv"
+    #     guardar_imagens(CAMINHO, modo, passo)
