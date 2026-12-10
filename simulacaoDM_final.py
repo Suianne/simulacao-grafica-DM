@@ -1,6 +1,6 @@
 """
-Simulação de um feixe laser gaussiano refletido por um espelho deformável
-segmentado de 40 atuadores (3 anéis: 8 + 16 + 16 segmentos, sem os "tilt arms").
+Simulação de um feixe laser gaussiano refletido por um ou dois espelhos deformáveis
+segmentados de 40 atuadores (3 anéis: 8 + 16 + 16 segmentos), com geometria atualizada.
 
 Fluxo:
     CSV (tensão por segmento) -> deformação da superfície z(x,y)
@@ -34,29 +34,50 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.linalg import spsolve
 
 # ============================ GEOMETRIA (mm) ===============================
-R_ESPELHO = 6.35                       # diâmetro do espelho = 12.7 mm
-R_ANEIS = [2.7, 5.0, R_ESPELHO]        # raio externo de cada anel (estimado do desenho)
+# Medidas atualizadas conforme o arquivo anexado:
+R_ESPELHO = 9.5                       # raio externo do espelho (diâmetro = 19 mm)
+R_ANEIS = [3.8, 7.0, R_ESPELHO]       # raios externos dos três anéis
 N_SETORES = [8, 16, 16]                # segmentos por anel
 PRIMEIRO_SEG = [1, 9, 25]              # numeração do 1º segmento de cada anel
 N_SEG = 40
 
+# Escalas de referência usadas para manter as proporções do modelo anterior.
+R_REF = 6.35
+PUPILA_REF = 10.0
+W_REF = 3.0
+CURV_REF = 5e-4
+
 # ======================= PARÂMETROS PADRÃO (ajustáveis) ====================
 LAMBDA_NM = 633.0        # comprimento de onda (nm)
-W_MM = 3.0               # raio 1/e² do feixe no espelho (mm)
-PUPILA_MM = 11.5         # diâmetro da pupila (mm)
-FOCO_MM = 500.0          # distância focal da lente que forma o plano focal (mm)
-V_MIN, V_MAX = 0.0, 300.0   # faixa de tensão (só para a escala de cores)
-V_REPOUSO = 150.0        # tensão que corresponde a "sem deformação" (V)
-CURV_POR_VOLT = 5e-4     # modelo bimorfo: curvatura por volt (1/(m·V))
+PUPILA_MM = 14.0         # diâmetro da pupila (mm)
+FOCO_MM = 500.0          # distância focal da lente (mm)
+V_MIN, V_MAX = 0.0, 300.0
+V_REPOUSO = 150.0        # tensão de referência (V)
 COEF_NM_POR_V = 1.0      # modelo local: deformação por volt (nm/V)
-SIGMA_MM = 0.6           # modelo local: suavização entre segmentos (mm)
+SIGMA_MM = 0.6           # suavização entre segmentos (mm)
+
+# Parâmetros derivados para conservar as proporções da configuração de referência.
+W_MM = W_REF * PUPILA_MM / PUPILA_REF
+CURV_POR_VOLT = CURV_REF * (R_REF / R_ESPELHO) ** 2
 
 MODELO = "bimorfo"       # "bimorfo" ou "local"
-JANELA_UM = None         # meia-largura da janela do plano focal (µm); None = automática
+JANELA_UM = None         # meia-largura da janela focal (µm); None = automática
 
-# Malha de simulação no plano do espelho
+# A malha precisa cobrir o espelho inteiro de 19 mm.
+# 20 mm evita cortar a borda; N_GRID=512 mantém o custo computacional controlado.
 N_GRID = 512
-L_GRID = 13.0e-3         # lado da malha (m); precisa ser > diâmetro do espelho
+L_GRID = 20.0e-3         # lado da malha no plano do espelho (m)
+
+# Orientação do 2º DM em relação ao feixe (montagem com relé óptico):
+# "igual", "giro180", "espelho_x" ou "espelho_y".
+ORIENTACAO_DM2 = "igual"
+ORIENTACOES = {
+    "igual": (1, 1),
+    "giro180": (-1, -1),
+    "espelho_x": (-1, 1),
+    "espelho_y": (1, -1),
+}
+
 
 
 # ============================ LEITURA DO CSV ===============================
@@ -131,49 +152,88 @@ def campo_plano_focal(E, x, lam, f, xf):
     return F @ E @ F.T * (x[1] - x[0]) ** 2
 
 
-def simular(volt, args):
+def _deformacao(volt, X, Y, dx, args, sx=1, sy=1):
+    """Deformação z (m) de um DM. (sx, sy) = -1 inverte a orientação do DM em x/y."""
+    ids = mapa_segmentos(sx * X, sy * Y)
+    dV = np.where(ids > 0, volt[np.clip(ids - 1, 0, N_SEG - 1)] - args.v_repouso, 0.0)
+    if args.modelo == "bimorfo":
+        z = deformacao_bimorfo(dV, ids, dx, args.curv)
+    else:
+        z = deformacao_local(dV, ids, dx, args.coef_nm_v, args.sigma_mm)
+    return ids, z
+
+
+def _rms_nm(z, inten):
+    W = 2 * z                                              # erro de frente de onda
+    Wm = (W * inten).sum() / inten.sum()
+    return np.sqrt(((W - Wm) ** 2 * inten).sum() / inten.sum()) * 1e9
+
+
+def simular(volts, args):
+    """volts: vetor com as 40 tensões de um DM, ou lista [volts_dm1, volts_dm2, ...]
+    com os DMs em série (o feixe reflete no DM1 e depois no DM2, em planos
+    conjugados da pupila: as fases se somam)."""
+    if np.ndim(volts[0]) == 0:
+        volts = [volts]
     lam = args.lambda_nm * 1e-9
     f = args.foco_mm * 1e-3
     w = args.w_mm * 1e-3
     R_pupila = args.pupila_mm * 1e-3 / 2
 
+    if args.pupila_mm > 2 * R_ESPELHO:
+        raise ValueError(
+            f"A pupila ({args.pupila_mm:.1f} mm) não pode ser maior que o espelho "
+            f"({2 * R_ESPELHO:.1f} mm)."
+        )
+    if L_GRID < 2 * R_ESPELHO * 1e-3:
+        raise ValueError(
+            "A malha computacional é menor que o diâmetro do espelho. "
+            "Aumente L_GRID para não truncar a geometria."
+        )
+
     dx = L_GRID / N_GRID
     x = (np.arange(N_GRID) - N_GRID // 2) * dx
     X, Y = np.meshgrid(x, x)
-    ids = mapa_segmentos(X, Y)
+    orient = ORIENTACOES[getattr(args, "orientacao_dm2", "igual")]
 
-    # tensão -> mapa de (V - V_repouso) por pixel
-    dV = np.where(ids > 0, volt[np.clip(ids - 1, 0, N_SEG - 1)] - args.v_repouso, 0.0)
-
-    if args.modelo == "bimorfo":
-        z = deformacao_bimorfo(dV, ids, dx, args.curv)
-    else:
-        z = deformacao_local(dV, ids, dx, args.coef_nm_v, args.sigma_mm)
+    ids_list, z_list = [], []
+    for k, v in enumerate(volts):
+        sx, sy = orient if k > 0 else (1, 1)               # a orientação vale para os DMs seguintes ao 1º
+        ids_k, z_k = _deformacao(v, X, Y, dx, args, sx, sy)
+        ids_list.append(ids_k)
+        z_list.append(z_k)
 
     pupila = np.hypot(X, Y) <= R_pupila
     amp = np.exp(-(X**2 + Y**2) / w**2) * pupila          # amplitude gaussiana (I ∝ e^{-2r²/w²})
     inten = amp**2
 
-    z = z - (z * inten).sum() / inten.sum()                # remove o pistão (média ponderada)
-    fase = 4 * np.pi * z / lam                             # luz vai e volta: 2z de caminho
+    # remove o pistão (média ponderada) de cada DM
+    z_list = [zk - (zk * inten).sum() / inten.sum() for zk in z_list]
+    z = sum(z_list)
+    fases = [4 * np.pi * zk / lam for zk in z_list]       # luz vai e volta: 2z de caminho
+    fase = sum(fases)                                      # fase total (todos os DMs)
 
     # plano focal
     w_f0 = lam * f / (np.pi * w)                           # cintura ideal no foco
     janela = args.janela_um * 1e-6 if args.janela_um else 6 * w_f0
     xf = np.linspace(-janela, janela, 401)
-    E_ref = campo_plano_focal(amp.astype(complex), x, lam, f, xf)
-    E_def = campo_plano_focal(amp * np.exp(1j * fase), x, lam, f, xf)
-    I_ref = np.abs(E_ref) ** 2
-    I_def = np.abs(E_def) ** 2
+    I_ref = np.abs(campo_plano_focal(amp.astype(complex), x, lam, f, xf)) ** 2
     pico_ref = I_ref.max()
-    I_ref, I_def = I_ref / pico_ref, I_def / pico_ref
 
-    W = 2 * z                                              # erro de frente de onda
-    Wm = (W * inten).sum() / inten.sum()
-    rms_nm = np.sqrt(((W - Wm) ** 2 * inten).sum() / inten.sum()) * 1e9
+    # intensidade no foco após cada DM (fases acumuladas)
+    I_etapas, acumulada = [], np.zeros_like(fase)
+    for fk in fases:
+        acumulada = acumulada + fk
+        I = np.abs(campo_plano_focal(amp * np.exp(1j * acumulada), x, lam, f, xf)) ** 2
+        I_etapas.append(I / pico_ref)
+    I_ref = I_ref / pico_ref
+    I_def = I_etapas[-1]
 
-    return dict(x=x, ids=ids, z=z, fase=fase, pupila=pupila, xf=xf,
-                I_ref=I_ref, I_def=I_def, rms_nm=rms_nm, strehl=I_def.max(), w_f0=w_f0)
+    return dict(x=x, ids=ids_list[0], ids_list=ids_list, z=z, z_list=z_list,
+                fase=fase, fases=fases, pupila=pupila, xf=xf,
+                I_ref=I_ref, I_def=I_def, I_etapas=I_etapas,
+                rms_nm=_rms_nm(z, inten), rms_list=[_rms_nm(zk, inten) for zk in z_list],
+                strehl=I_def.max(), w_f0=w_f0)
 
 
 # ============================ GRÁFICOS ======================================
@@ -210,7 +270,7 @@ def contornos_segmentos(ax, cor="k", lw=0.6, alpha=0.6):
         r_in = r_out
 
 
-def painel_tensoes(ax, fig, volt, args):
+def painel_tensoes(ax, fig, volt, args, titulo="Tensões nos segmentos (pupila tracejada)"):
     cmap, norm = plt.get_cmap("jet"), Normalize(args.v_min, args.v_max)
     r_in = 0.0
     for r_out, n, primeiro in zip(R_ANEIS, N_SETORES, PRIMEIRO_SEG):
@@ -232,7 +292,7 @@ def painel_tensoes(ax, fig, volt, args):
     ax.set_aspect("equal")
     ax.set_xlabel("x (mm)")
     ax.set_ylabel("y (mm)")
-    ax.set_title("Tensões nos segmentos (pupila tracejada)")
+    ax.set_title(titulo)
     sm = plt.cm.ScalarMappable(norm=norm, cmap=cmap)
     barra_cores(fig, sm, ax, "Tensão (V)")
 
@@ -261,7 +321,7 @@ def painel_foco(ax, fig, xf, I, titulo):
     barra_cores(fig, im, ax, "Intensidade (I/I$_{0,\\,ref}$)")
 
 
-def figura(volt, res, args, nome):
+def _figura_1dm(volt, res, args, nome):
     fig, axs = plt.subplots(2, 3, figsize=(17, 10), facecolor="#101010",
                             gridspec_kw={"hspace": 0.35, "wspace": 0.38})
     x, xf = res["x"], res["xf"]
@@ -298,6 +358,75 @@ def figura(volt, res, args, nome):
         f"razão de pico (Strehl) = {res['strehl']:.3f}",
         color=TXT, fontsize=13)
     return fig
+
+def _figura_multi(volts, res, args, nome):
+    """Figura para DMs em série: uma linha por DM (tensões, deformação, fase e foco
+    acumulado até aquele DM) e, na última linha, a fase total e o foco final."""
+    n = len(volts)
+    rows = n + 1
+    fig = plt.figure(figsize=(22, 5.2 * rows), facecolor="#101010")
+    gs = fig.add_gridspec(rows, 4, hspace=0.42, wspace=0.45)
+    x, xf = res["x"], res["xf"]
+    mirror = res["ids"] > 0
+    eixos = []
+    orient = getattr(args, "orientacao_dm2", "igual")
+
+    for k in range(n):
+        etq = f"DM{k + 1}" + (f" [{orient}]" if k > 0 and orient != "igual" else "")
+        axs = [fig.add_subplot(gs[k, c]) for c in range(4)]
+        eixos += axs
+        painel_tensoes(axs[0], fig, volts[k], args, f"{etq}: tensões nos segmentos")
+        painel_mapa(axs[1], fig, x, res["z_list"][k] * 1e9, mirror,
+                    f"{etq}: deformação (RMS frente de onda = {res['rms_list'][k]:.0f} nm)",
+                    "z (nm)", "RdBu_r", args)
+        painel_mapa(axs[2], fig, x, res["fases"][k], res["pupila"],
+                    f"{etq}: fase imposta", "Fase (rad)", "twilight_shifted", args)
+        rotulo = "após DM1" if k == 0 else f"após DM1…DM{k + 1}"
+        painel_foco(axs[3], fig, xf, res["I_etapas"][k], f"Plano focal {rotulo}")
+
+    ax_ft = fig.add_subplot(gs[n, 0])
+    ax_fr = fig.add_subplot(gs[n, 1])
+    ax_c = fig.add_subplot(gs[n, 2:])
+    eixos += [ax_ft, ax_fr, ax_c]
+    painel_mapa(ax_ft, fig, x, res["fase"], res["pupila"],
+                f"Fase total (DM1 + ... + DM{n})", "Fase (rad)", "twilight_shifted", args)
+    painel_foco(ax_fr, fig, xf, res["I_ref"], "Plano focal: espelho plano (referência)")
+
+    c0 = len(xf) // 2
+    ax_c.plot(xf * 1e6, res["I_ref"][c0, :], "w--", lw=1.2, label="Referência (corte em x)")
+    cores = ["#ffa500", "#7CFC00", "#ff4fd8", "#ffee00"]
+    for k, I in enumerate(res["I_etapas"]):
+        j, _ = np.unravel_index(np.argmax(I), I.shape)
+        nome_k = f"após DM{k + 1}" if k == 0 else f"após DM1…DM{k + 1}"
+        ax_c.plot(xf * 1e6, I[j, :], color=cores[k % 4], lw=1.6, label=f"{nome_k} (corte em x)")
+    I = res["I_def"]
+    _, i = np.unravel_index(np.argmax(I), I.shape)
+    ax_c.plot(xf * 1e6, I[:, i], color="#00bfff", lw=1.6, label="Final (corte em y)")
+    ax_c.set_xlabel("Posição (µm)")
+    ax_c.set_ylabel("Intensidade (I/I$_{0,\\,ref}$)")
+    ax_c.set_title("Cortes do perfil de intensidade no foco")
+    ax_c.grid(alpha=0.25)
+    ax_c.legend(facecolor="#202020", labelcolor=TXT, edgecolor="#555", fontsize=8)
+
+    for a in eixos:
+        estilo_escuro(a)
+    fig.suptitle(
+        f"{nome} — {n} DMs em série, modelo {args.modelo} | $\\lambda$ = {args.lambda_nm:.0f} nm, "
+        f"w = {args.w_mm:.1f} mm, f = {args.foco_mm:.0f} mm | "
+        f"RMS total da frente de onda = {res['rms_nm']:.0f} nm | "
+        f"razão de pico (Strehl) = {res['strehl']:.3f}",
+        color=TXT, fontsize=14, y=0.995)
+    return fig
+
+
+def figura(volts, res, args, nome):
+    """Figura-resumo: aceita as tensões de um DM (vetor) ou a lista [DM1, DM2, ...]."""
+    if np.ndim(volts[0]) == 0:
+        volts = [volts]
+    if len(volts) == 1:
+        return _figura_1dm(volts[0], res, args, nome)
+    return _figura_multi(volts, res, args, nome)
+
 
 def plot_fase_3d(res, args, nome):
     """Superfície 3D da fase (em radianos) da pupila do DM"""
@@ -364,38 +493,91 @@ def salvar_foco(res, args, nome_arquivo_saida, dpi=200):
     )
     plt.close(fig)
     print(f"Imagem recortada do plano focal salva em: {nome_arquivo_saida}")
+    
+def salvar_piso_fase(res, args, caminho_saida, dpi=200, niveis=20, vmax=None):
+    """Salva só a projeção de contornos da fase (a que fica no "chão" do gráfico 3D),
+    sem eixos, título nem barra de cores, recortada rente à pupila.
+ 
+    niveis: número de faixas de cor dos contornos (igual ao do gráfico 3D).
+    vmax:   escala de cor fixa, de -vmax a +vmax (rad). Com None, usa o máximo
+            de cada arquivo (mesma escala do gráfico 3D); use um valor fixo
+            para que todas as imagens de uma varredura sejam comparáveis."""
+    x_mm = res["x"] * 1e3
+    R = args.pupila_mm / 2
+ 
+    sel = np.abs(x_mm) <= R * 1.01
+    xs = x_mm[sel]
+    fase = np.where(res["pupila"], res["fase"], np.nan)[np.ix_(sel, sel)]
+    X, Y = np.meshgrid(xs, xs)
+    if vmax is None:
+        vmax = np.nanmax(np.abs(fase)) or 1.0
+ 
+    n = len(xs)
+    fig = plt.figure(figsize=(n / 100, n / 100), dpi=dpi)
+    ax = fig.add_axes([0, 0, 1, 1])
+    ax.axis("off")
+    ax.contourf(X, Y, fase, levels=np.linspace(-vmax, vmax, niveis + 1),
+                cmap="turbo", vmin=-vmax, vmax=vmax, extend="both")
+    ax.set_xlim(xs[0], xs[-1])
+    ax.set_ylim(xs[0], xs[-1])
+    ax.set_aspect("equal")
+    fig.savefig(caminho_saida, dpi=dpi, bbox_inches="tight", pad_inches=0, facecolor="black")
+    plt.close(fig)
+    print(f"Imagem do piso da fase salva em: {caminho_saida}")
 
 # ============================ PROGRAMA ======================================
 def main():
-    CAMINHO_CSV = "-1.00.csv"
+    # Informe o CSV de cada espelho.
+    # Para simular apenas um DM, deixe CAMINHO_CSV_DM2 = None.
+    CAMINHO_CSV_DM1 = "modos_unicos/Z5/Z5_amp0.50.csv"
+    CAMINHO_CSV_DM2 = "modos_unicos/Z5/Z5_amp-0.50.csv"
 
-    # Parâmetros: todos vêm dos valores padrão definidos no topo do arquivo
+    # Parâmetros ópticos e dimensões atualizados conforme a nova configuração.
     args = SimpleNamespace(
         modelo=MODELO, lambda_nm=LAMBDA_NM, w_mm=W_MM, pupila_mm=PUPILA_MM,
         foco_mm=FOCO_MM, janela_um=JANELA_UM, v_repouso=V_REPOUSO,
         v_min=V_MIN, v_max=V_MAX, curv=CURV_POR_VOLT,
         coef_nm_v=COEF_NM_POR_V, sigma_mm=SIGMA_MM,
+        orientacao_dm2=ORIENTACAO_DM2,
     )
 
-    volt = ler_csv(CAMINHO_CSV)
-    res = simular(volt, args)
-    fig = figura(volt, res, args, Path(CAMINHO_CSV).name)
-    saida = Path(CAMINHO_CSV).with_name(Path(CAMINHO_CSV).stem + "_simulacao.png")
-    fig.savefig(saida, dpi=140, facecolor=fig.get_facecolor())
-    print(f"RMS = {res['rms_nm']:.1f} nm | Strehl = {res['strehl']:.3f} -> {saida}")
-    plt.show()
+    caminhos = [CAMINHO_CSV_DM1]
+    if CAMINHO_CSV_DM2 is not None:
+        caminhos.append(CAMINHO_CSV_DM2)
 
-    # ---- PLot 3d da fase
-    
-    fig = plot_fase_3d(res, args, Path(CAMINHO_CSV).name)
-    saida = Path(CAMINHO_CSV).with_name(Path(CAMINHO_CSV).stem + "_fase3d.png")
-    fig.savefig(saida, dpi=150, facecolor=fig.get_facecolor())
-    print(f"Figura salva em {saida}")
+    volts = [ler_csv(caminho) for caminho in caminhos]
+    nome = " + ".join(Path(c).name for c in caminhos)
+
+    # O feixe passa pelo DM1 e depois pelo DM2. As fases refletidas
+    # são somadas porque os espelhos estão em planos conjugados da pupila.
+    res = simular(volts, args)
+
+    base = Path(CAMINHO_CSV_DM1).with_suffix("")
+    sufixo = "_2DM" if len(volts) == 2 else "_1DM"
+
+    fig = figura(volts, res, args, nome)
+    saida = Path(f"testeZ5_{sufixo}_simulacao.png")
+    fig.savefig(saida, dpi=140, facecolor=fig.get_facecolor())
+    print(f"RMS total = {res['rms_nm']:.1f} nm | Strehl = {res['strehl']:.3f} -> {saida}")
     plt.show()
-    
-    saida_foco= Path(CAMINHO_CSV).with_name(Path(CAMINHO_CSV).stem + "_plano_focal_crop.png")
-    salvar_foco(res, saida_foco, "saida.png")
-    
+    plt.close(fig)
+
+    # Gráfico 3D da fase total resultante dos DMs.
+    fig = plot_fase_3d(res, args, nome)
+    saida_fase = Path(f"testeZ5_{sufixo}_fase3d.png")
+    fig.savefig(saida_fase, dpi=150, facecolor=fig.get_facecolor())
+    print(f"Figura da fase salva em {saida_fase}")
+    plt.show()
+    plt.close(fig)
+
+    # Imagem isolada do plano focal final.
+    saida_foco = Path(f"testeZ5_{sufixo}_plano_focal.png")
+    salvar_foco(res, args, saida_foco)
+
+    # Projeção 2D da fase total, útil para comparar configurações.
+    saida_piso = Path(f"testeZ5_{sufixo}_piso_fase.png")
+    salvar_piso_fase(res, args, saida_piso)
+
 
 if __name__ == "__main__":
     main()
