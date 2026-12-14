@@ -238,9 +238,20 @@ def simular(volts, args):
 
 # ============================ GRÁFICOS ======================================
 CMAP_LASER = LinearSegmentedColormap.from_list(
-    "laser", ["black", "#3b0000", "#b00000", "#ff2a00", "#ff9a8a", "white"])
-TXT = "white"
+    "laser",
+    [
+        (0.00, "#000000"),  # Preto: intensidade nula
+        (0.15, "#240000"),  # Vermelho muito escuro
+        (0.35, "#800000"),  # Vermelho escuro
+        (0.55, "#e00000"),  # Vermelho intenso
+        (0.75, "#ff4500"),  # Vermelho alaranjado
+        (0.90, "#ffb000"),  # Amarelo alaranjado
+        (1.00, "#ffffff")   # Branco: intensidade máxima
+    ],
+    N=256
+)
 
+TXT = "white"
 
 def estilo_escuro(ax):
     ax.set_facecolor("#181818")
@@ -529,8 +540,8 @@ def salvar_piso_fase(res, args, caminho_saida, dpi=200, niveis=20, vmax=None):
 def main():
     # Informe o CSV de cada espelho.
     # Para simular apenas um DM, deixe CAMINHO_CSV_DM2 = None.
-    CAMINHO_CSV_DM1 = "modos_unicos/Z5/Z5_amp0.50.csv"
-    CAMINHO_CSV_DM2 = "modos_unicos/Z5/Z5_amp-0.50.csv"
+    CAMINHO_CSV_DM1 = "modos_unicos/Z10/Z10_amp0.90.csv"
+    CAMINHO_CSV_DM2 = None
 
     # Parâmetros ópticos e dimensões atualizados conforme a nova configuração.
     args = SimpleNamespace(
@@ -556,7 +567,7 @@ def main():
     sufixo = "_2DM" if len(volts) == 2 else "_1DM"
 
     fig = figura(volts, res, args, nome)
-    saida = Path(f"testeZ5_{sufixo}_simulacao.png")
+    saida = Path(f"testeZ10_{sufixo}_simulacao.png")
     fig.savefig(saida, dpi=140, facecolor=fig.get_facecolor())
     print(f"RMS total = {res['rms_nm']:.1f} nm | Strehl = {res['strehl']:.3f} -> {saida}")
     plt.show()
@@ -564,18 +575,18 @@ def main():
 
     # Gráfico 3D da fase total resultante dos DMs.
     fig = plot_fase_3d(res, args, nome)
-    saida_fase = Path(f"testeZ5_{sufixo}_fase3d.png")
+    saida_fase = Path(f"testeZ10_{sufixo}_fase3d.png")
     fig.savefig(saida_fase, dpi=150, facecolor=fig.get_facecolor())
     print(f"Figura da fase salva em {saida_fase}")
     plt.show()
     plt.close(fig)
 
     # Imagem isolada do plano focal final.
-    saida_foco = Path(f"testeZ5_{sufixo}_plano_focal.png")
+    saida_foco = Path(f"testeZ10_{sufixo}_plano_focal.png")
     salvar_foco(res, args, saida_foco)
 
     # Projeção 2D da fase total, útil para comparar configurações.
-    saida_piso = Path(f"testeZ5_{sufixo}_piso_fase.png")
+    saida_piso = Path(f"testeZ10_{sufixo}_piso_fase.png")
     salvar_piso_fase(res, args, saida_piso)
 
 
